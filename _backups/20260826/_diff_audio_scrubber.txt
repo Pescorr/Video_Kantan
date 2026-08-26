@@ -1,0 +1,105 @@
+--- 
++++ 
+@@ -24,6 +24,10 @@
+ CHANNELS = 2
+ BLOCK_SIZE = 512  # ~11.6ms @ 44100Hz
+ 
++# B1: ドリフト微小速度補正のパラメータ（旧「100ms閾値のハードスナップ」の代替）
++MAX_DRIFT_ADJ = 0.03             # 速度補正の上限（±3%）
++DRIFT_WINDOW = SAMPLE_RATE * 2.0  # 平滑化窓: 2秒（サンプル数）
++
+ 
+ class AudioScrubber:
+     """AUDIOSTRETCH: テープスクラブ音声エンジン"""
+@@ -39,6 +43,10 @@
+         self._scrub_speed: float = 0.0    # サンプル/出力サンプル比率
+         self._active: bool = False
+         self._volume: float = 1.0
++
++        # B1: ドリフト補正状態（continuous再生時のみ有効）
++        self._target_pos: float = 0.0          # sync_to_timestamp() が更新する目標位置
++        self._drift_correction: bool = False   # True のときコールバックで±3%速度補正を行う
+ 
+         self._stream: Optional[object] = None  # sd.OutputStream
+ 
+@@ -115,6 +123,8 @@
+         with self._lock:
+             self._active = True
+             self._scrub_speed = 0.0
++            # スクラブ（シークバー）中は速度補正を無効化（B1）
++            self._drift_correction = False
+ 
+         self._stream = sd.OutputStream(
+             samplerate=SAMPLE_RATE,
+@@ -139,8 +149,11 @@
+ 
+         with self._lock:
+             self._current_pos = time_sec * SAMPLE_RATE
++            # B1: 目標位置を現在位置から開始し、continuous再生中は速度補正を有効化
++            self._target_pos = time_sec * SAMPLE_RATE
+             self._scrub_speed = speed
+             self._active = True
++            self._drift_correction = True
+ 
+         self._stream = sd.OutputStream(
+             samplerate=SAMPLE_RATE,
+@@ -171,16 +184,17 @@
+             self._scrub_speed = speed
+ 
+     def sync_to_timestamp(self, time_sec: float):
+-        """映像タイムスタンプに音声位置を同期（ドリフト補正）
+-
+-        100ms以上ずれている場合のみ位置を修正する。
++        """映像タイムスタンプから音声の目標位置を更新（B1）
++
++        旧実装は100ms以上ずれた瞬間に _current_pos を即時書き換え
++        （ハードスナップ）しており、音飛び・巻き戻しが発生していた。
++        本修正では目標位置の更新のみを行い、実際の追いつきは
++        _audio_callback() 側の微小速度補正（±3%）で滑らかに吸収する。
+         """
+         with self._lock:
+             if not self._active:
+                 return
+-            target_pos = time_sec * SAMPLE_RATE
+-            if abs(self._current_pos - target_pos) > SAMPLE_RATE * 0.1:
+-                self._current_pos = target_pos
++            self._target_pos = time_sec * SAMPLE_RATE
+ 
+     def stop_scrub(self):
+         """スクラブ出力を停止"""
+@@ -207,6 +221,8 @@
+         with self._lock:
+             self._current_pos = sample_pos
+             self._scrub_speed = velocity
++            # スクラブ中は _current_pos を直接制御するため速度補正を無効化（B1）
++            self._drift_correction = False
+ 
+     def set_volume(self, vol: float):
+         """音量設定 (0.0 - 1.0)"""
+@@ -227,11 +243,26 @@
+             speed = self._scrub_speed
+             pos = self._current_pos
+             volume = self._volume
++            # B1: 目標位置と速度補正の有効可否を取得
++            target_pos = self._target_pos
++            drift_correction = self._drift_correction
+ 
+         # 速度がほぼ0 → 無音
+         if abs(speed) < 0.05:
+             outdata[:] = 0
+             return
++
++        # B1: ドリフト微小速度補正（±3%以内）
++        # drift>0（音声が映像より遅れている）→ 速度を上げて追いつく。
++        # ハードスナップの巻き戻しを滑らかな速度調整に置き換える。
++        if drift_correction and speed > 0:
++            drift = target_pos - pos
++            adj = drift / DRIFT_WINDOW
++            if adj > MAX_DRIFT_ADJ:
++                adj = MAX_DRIFT_ADJ
++            elif adj < -MAX_DRIFT_ADJ:
++                adj = -MAX_DRIFT_ADJ
++            speed *= (1.0 + adj)
+ 
+         data = self._audio_data
+         n_total = len(data)

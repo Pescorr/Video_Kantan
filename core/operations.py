@@ -97,9 +97,11 @@ def _build_trim_lossless(
     start: float, end: float,
 ) -> list[str]:
     """ロスレストリミング"""
+    # 入力側 -t は「seek開始点からの読み取り量（相対）」で、A〜B区間を正しく抽出する
+    dur = max(0.001, end - start)
     return [
         "-ss", f"{start:.3f}",
-        "-to", f"{end:.3f}",
+        "-t", f"{dur:.3f}",
         "-i", input_path,
         "-c", "copy",
         "-avoid_negative_ts", "make_zero",
@@ -118,7 +120,9 @@ def _build_mp4_export(
 
     # 入力（トリミング付き）
     if start > 0 or end > 0:
-        args.extend(["-ss", f"{start:.3f}", "-to", f"{end:.3f}"])
+        # 入力側 -t は「seek開始点からの読み取り量（相対）」で、A〜B区間を正しく抽出する
+        dur = max(0.001, end - start)
+        args.extend(["-ss", f"{start:.3f}", "-t", f"{dur:.3f}"])
     args.extend(["-i", input_path])
 
     # フィルタチェーン構築
@@ -196,7 +200,9 @@ def _build_gif_export(
 
     # 入力（トリミング付き）
     if start > 0 or end > 0:
-        args.extend(["-ss", f"{start:.3f}", "-to", f"{end:.3f}"])
+        # 入力側 -t は「seek開始点からの読み取り量（相対）」で、A〜B区間を正しく抽出する
+        dur = max(0.001, end - start)
+        args.extend(["-ss", f"{start:.3f}", "-t", f"{dur:.3f}"])
     args.extend(["-i", input_path])
 
     # フィルタ構築

@@ -1,0 +1,58 @@
+--- 
++++ 
+@@ -242,17 +242,29 @@
+ 
+         frame_size = display_w * display_h * 3
+         original_frame_interval = 1.0 / meta.fps
+-        frame_index = 0
++
++        # B2: タイムスタンプを実経過時間ベースに変更（理想値 frame_index*interval の代替）
++        # 毎フレームの dt × speed を累積。一時停止待機時間は除外するため、
++        # 速度一定時は (now - pass_start) * speed と等価。
++        prev_frame_wall: Optional[float] = None
++        elapsed_media = 0.0
+ 
+         while not self._stop_event.is_set():
+             # 一時停止中は待機
++            was_paused = False
+             while self._paused and not self._stop_event.is_set():
+                 time.sleep(0.05)
++                was_paused = True
+ 
+             if self._stop_event.is_set():
+                 break
+ 
+             frame_start = time.perf_counter()
++
++            # B2: 実経過時間 × speed をメディア進捗として累積（一時停止待機は除外）
++            if prev_frame_wall is not None and not was_paused:
++                elapsed_media += (frame_start - prev_frame_wall) * self._speed
++            prev_frame_wall = frame_start
+ 
+             # 1フレーム読み取り
+             data = process.stdout.read(frame_size)
+@@ -263,11 +275,11 @@
+                 img = Image.frombytes("RGB", (display_w, display_h), data)
+ 
+                 if reverse:
+-                    # 逆再生: タイムスタンプはB→Aに進行
+-                    timestamp = self._b_point - frame_index * original_frame_interval
+-                    timestamp = max(timestamp, self._a_point)
++                    # 逆再生: タイムスタンプはB→Aに進行（B2: 実経過時間ベース、A点でクランプ）
++                    timestamp = max(self._b_point - elapsed_media, self._a_point)
+                 else:
+-                    timestamp = start_time + frame_index * original_frame_interval
++                    # 順再生（B2: 実経過時間ベース、B点でクランプ）
++                    timestamp = min(start_time + elapsed_media, self._b_point)
+ 
+                 self._current_time = timestamp
+ 
+@@ -279,8 +291,6 @@
+                     self._audio_scrubber.sync_to_timestamp(timestamp)
+             except Exception:
+                 break
+-
+-            frame_index += 1
+ 
+             # FPSに合わせてスリープ（速度反映）
+             display_interval = original_frame_interval / self._speed
