@@ -284,6 +284,20 @@ class VideoKantanApp(QMainWindow):
         self._player.seekbar.set_audiostretch_active(enabled)
         if not enabled:
             self._audio_scrubber.stop_scrub()
+        # NEW: 再生/一時停止中の切替は音声経路を再構築するため再生を再起動。
+        # _on_playback_mode_changed()（gui/app.py:268）と同型。
+        if self._engine.is_playing or self._engine.is_paused:
+            saved_time = self._engine.current_time
+            self._engine.stop()
+            self._engine._current_time = saved_time
+            a = self._player.seekbar.get_a_time()
+            b = self._player.seekbar.get_b_time()
+            self._engine.set_ab(a, b)
+            self._engine.play(
+                on_frame=self._on_frame_received,
+                on_loop=self._on_loop,
+            )
+            self._player.update_play_state(True)
 
     def _on_scrub_started(self):
         if not self._audiostretch_enabled or not self._audio_scrubber.is_loaded:

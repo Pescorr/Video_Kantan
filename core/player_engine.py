@@ -187,8 +187,8 @@ class PlayerEngine:
                     if self._audio:
                         self._audio.load_if_needed(self._filepath)
                         self._audio.set_ab(self._a_point, self._b_point)
+                        self._audio.set_playback_rate(self._speed)  # NEW: play の前に速度を設定（保留実行時の 1.0x 瞬間を防止）
                         self._audio.play(start_time)
-                        self._audio.set_playback_rate(self._speed)
                 elif mode == PlaybackMode.REVERSE:
                     if self._audio_scrubber and self._audio_scrubber.is_loaded:
                         self._audio_scrubber.start_continuous(self._b_point, -self._speed)
@@ -335,9 +335,8 @@ class PlayerEngine:
             if self._audio_scrubber:
                 self._audio_scrubber.stop_continuous()
             if self._audio:
-                self._audio.seek(self._a_point)
-                self._audio.set_playback_rate(self._speed)
-                self._audio.resume()
+                self._audio.set_playback_rate(self._speed)  # NEW: 速度設定を seek の前に移動（seek_and_play との順序不整合を解消）
+                self._audio.seek_and_play(self._a_point)  # NEW: seek + 再生確立を単一操作に統一（resume と挙動等価）
 
     def _playback_loop(self):
         """再生ループ（バックグラウンドスレッド）"""
@@ -386,7 +385,7 @@ class PlayerEngine:
                     # BOOMERANGは_start_pass_audioで処理されるため不要
             elif self._audio_enabled:
                 if mode == PlaybackMode.NORMAL and self._audio:
-                    self._audio.seek(self._a_point)
+                    self._audio.seek_and_play(self._a_point)  # NEW: seek + 再生再開（EndOfMedia 後の StoppedState から setPosition のみでは再開されないため）
                 elif mode == PlaybackMode.REVERSE and self._audio_scrubber:
                     self._audio_scrubber.stop_continuous()
                     self._audio_scrubber.start_continuous(self._b_point, -self._speed)
