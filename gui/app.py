@@ -650,6 +650,8 @@ class VideoKantanApp(QMainWindow):
             args = build_export_args(
                 meta.filepath, output_path, options, is_output_gif, meta.duration,
                 video_width=meta.width,
+                ffmpeg=self._ffmpeg,
+                fps=meta.fps,
             )
         except Exception as e:
             QMessageBox.critical(self, tr("err_command_title"), tr("err_command_msg", error=str(e)))

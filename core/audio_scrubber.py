@@ -27,6 +27,9 @@ BLOCK_SIZE = 512  # ~11.6ms @ 44100Hz
 # B1: ドリフト微小速度補正のパラメータ（旧「100ms閾値のハードスナップ」の代替）
 MAX_DRIFT_ADJ = 0.03             # 速度補正の上限（±3%）
 DRIFT_WINDOW = SAMPLE_RATE * 2.0  # 平滑化窓: 2秒（サンプル数）
+# ±3%の速度補正では現実的な時間内に戻せないほど大きなズレの復帰用セーフティ。
+# 通常再生では到達しない（到達する場合はシーク・デコード停止などの異常系）。
+MAX_DRIFT_SNAP = SAMPLE_RATE * 1.0  # 1秒
 
 
 class AudioScrubber:
@@ -47,6 +50,7 @@ class AudioScrubber:
         # B1: ドリフト補正状態（continuous再生時のみ有効）
         self._target_pos: float = 0.0          # sync_to_timestamp() が更新する目標位置
         self._drift_correction: bool = False   # True のときコールバックで±3%速度補正を行う
+        self._sync_primed: bool = False        # 再生開始直後の初回同期を済ませたか
 
         self._stream: Optional[object] = None  # sd.OutputStream
 
@@ -154,6 +158,7 @@ class AudioScrubber:
             self._scrub_speed = speed
             self._active = True
             self._drift_correction = True
+            self._sync_primed = False
 
         self._stream = sd.OutputStream(
             samplerate=SAMPLE_RATE,
@@ -190,11 +195,24 @@ class AudioScrubber:
         （ハードスナップ）しており、音飛び・巻き戻しが発生していた。
         本修正では目標位置の更新のみを行い、実際の追いつきは
         _audio_callback() 側の微小速度補正（±3%）で滑らかに吸収する。
+
+        例外は2つ:
+        - 初回: start_continuous() は映像パイプ（FFmpeg起動に数百ms）より先に
+          鳴り始めるため、最初のフレームが届いた時点で固定オフセットを消す。
+        - 1秒超のズレ: ±3%では戻せないためスナップで復帰させる（異常系のみ）。
         """
         with self._lock:
             if not self._active:
                 return
-            self._target_pos = time_sec * SAMPLE_RATE
+            target = time_sec * SAMPLE_RATE
+            self._target_pos = target
+            if not self._drift_correction:
+                return
+            if not self._sync_primed:
+                self._current_pos = target
+                self._sync_primed = True
+            elif abs(target - self._current_pos) > MAX_DRIFT_SNAP:
+                self._current_pos = target
 
     def stop_scrub(self):
         """スクラブ出力を停止"""
@@ -252,6 +270,14 @@ class AudioScrubber:
             outdata[:] = 0
             return
 
+        data = self._audio_data
+        n_total = len(data)
+        if n_total < 2:
+            outdata[:] = 0
+            return
+
+        base_speed = speed
+
         # B1: ドリフト微小速度補正（±3%以内）
         # drift>0（音声が映像より遅れている）→ 速度を上げて追いつく。
         # ハードスナップの巻き戻しを滑らかな速度調整に置き換える。
@@ -264,28 +290,33 @@ class AudioScrubber:
                 adj = -MAX_DRIFT_ADJ
             speed *= (1.0 + adj)
 
-        data = self._audio_data
-        n_total = len(data)
+        # B4: 線形補間をnumpyでベクトル化。
+        # 旧実装は frames(512) 回の Python ループで ~11.6ms のコールバック予算を
+        # 圧迫し、高負荷時に xrun（無音挿入 = そのぶん音声位置が進まない）を招いて
+        # いた。xrun は映像とのズレの累積要因でもあるため合わせて解消する。
+        positions = pos + speed * np.arange(frames, dtype=np.float64)
+        idx = np.floor(positions).astype(np.int64)
+        frac = (positions - idx).astype(np.float32)[:, None]
 
-        # フレームごとにサンプルを生成（線形補間）
-        for i in range(frames):
-            if 0 <= pos < n_total - 1:
-                idx = int(pos)
-                frac = pos - idx
-                outdata[i] = data[idx] * (1.0 - frac) + data[idx + 1] * frac
-            elif 0 <= int(pos) < n_total:
-                outdata[i] = data[int(pos)]
-            else:
-                outdata[i] = 0
-            pos += speed
+        interp = (idx >= 0) & (idx < n_total - 1)   # 線形補間できる範囲
+        edge = (idx == n_total - 1)                  # 最終サンプル（補間相手なし）
+
+        safe_idx = np.clip(idx, 0, n_total - 2)
+        block = data[safe_idx] * (1.0 - frac) + data[safe_idx + 1] * frac
+        if edge.any():
+            block[edge] = data[n_total - 1]
+        block[~(interp | edge)] = 0.0
+
+        pos = pos + speed * frames
 
         # 速度に応じた音量スケーリング（極端な速度での音割れ防止）
-        speed_abs = abs(speed)
+        # ドリフト補正後ではなく基準速度で判定する（補正で音量が揺れないように）
+        speed_abs = abs(base_speed)
         if speed_abs > 1.0:
             vol_scale = 1.0 / speed_abs
         else:
             vol_scale = 1.0
-        outdata *= volume * vol_scale
+        outdata[:] = block * (volume * vol_scale)
 
         with self._lock:
             self._current_pos = pos

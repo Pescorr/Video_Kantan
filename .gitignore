@@ -7,3 +7,5 @@ license/license.key
 *.exe
 *.lnk
 .claude/
+/_backups
+*.mp4

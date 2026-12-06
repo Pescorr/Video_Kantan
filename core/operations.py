@@ -51,6 +51,35 @@ def _build_watermark_filter(video_width: int = 0) -> str:
     )
 
 
+def _can_cut_lossless(
+    ffmpeg,
+    input_path: str,
+    start: float,
+    fps: float,
+) -> bool:
+    """A地点でロスレス（-c copy）切り出しが使えるかを判定
+
+    `-c copy` はキーフレーム境界でしか切れない。A がキーフレームからずれている
+    場合、FFmpeg は A 以前の直近キーフレームから出力するため、GOP が長い動画
+    （libx264 の既定 keyint=250 なら 25fps で10秒）では「動画の先頭から数秒」
+    といった想定外の出力になる。ずれている場合は再エンコード経路に回す。
+    """
+    # 1フレーム以内のずれは許容（GIF等、全フレームがキーフレームの場合を含む）
+    tolerance = max(0.05, 1.2 / fps) if fps > 0 else 0.05
+
+    if start <= tolerance:
+        return True  # 先頭は必ずキーフレーム
+    if ffmpeg is None:
+        return False  # 判定できないなら安全側（再エンコード）
+
+    from core.metadata import get_keyframe_at_or_before
+
+    keyframe = get_keyframe_at_or_before(ffmpeg, input_path, start)
+    if keyframe is None:
+        return False
+    return (start - keyframe) <= tolerance
+
+
 def build_export_args(
     input_path: str,
     output_path: str,
@@ -58,10 +87,16 @@ def build_export_args(
     is_gif: bool,
     duration: float,
     video_width: int = 0,
+    ffmpeg=None,
+    fps: float = 0.0,
 ) -> list[str]:
     """エクスポート用のFFmpegコマンド引数を構築
 
     複数操作を1回のFFmpeg実行で適用する。
+
+    Args:
+        ffmpeg: FFmpegWrapper。ロスレス切り出し可否のキーフレーム判定に使う
+        fps: 動画のFPS。キーフレーム判定の許容誤差に使う
     """
     trim_start = options.trim_start
     trim_end = options.trim_end if options.trim_end > 0 else duration
@@ -82,7 +117,9 @@ def build_export_args(
         and (trim_start > 0 or trim_end < duration)
     )
 
-    if is_trim_only:
+    # ロスレス切り出しは A がキーフレーム上にある場合のみ。
+    # そうでない場合は下の再エンコード経路（フレーム単位で正確）に回す。
+    if is_trim_only and _can_cut_lossless(ffmpeg, input_path, trim_start, fps):
         return _build_trim_lossless(input_path, output_path, trim_start, trim_end)
 
     # filter_complexで複合操作を構築
@@ -119,9 +156,9 @@ def _build_mp4_export(
     args = []
 
     # 入力（トリミング付き）
+    dur = max(0.001, end - start)
     if start > 0 or end > 0:
         # 入力側 -t は「seek開始点からの読み取り量（相対）」で、A〜B区間を正しく抽出する
-        dur = max(0.001, end - start)
         args.extend(["-ss", f"{start:.3f}", "-t", f"{dur:.3f}"])
     args.extend(["-i", input_path])
 
@@ -172,6 +209,12 @@ def _build_mp4_export(
         if vfilters:
             args.extend(["-vf", ",".join(vfilters)])
 
+    # 出力側 -t でA〜B区間ちょうどの長さに揃える（入力側 -t だけでは
+    # キーフレーム境界の都合で末尾が数フレーム長くなる）。
+    # ブーメランは出力が区間長の2倍になるため対象外。
+    if not options.boomerang and (start > 0 or end > 0):
+        args.extend(["-t", f"{dur:.3f}"])
+
     # 出力設定
     args.extend([
         "-c:v", "libx264",
@@ -199,9 +242,9 @@ def _build_gif_export(
     args = []
 
     # 入力（トリミング付き）
+    dur = max(0.001, end - start)
     if start > 0 or end > 0:
         # 入力側 -t は「seek開始点からの読み取り量（相対）」で、A〜B区間を正しく抽出する
-        dur = max(0.001, end - start)
         args.extend(["-ss", f"{start:.3f}", "-t", f"{dur:.3f}"])
     args.extend(["-i", input_path])
 
@@ -246,6 +289,11 @@ def _build_gif_export(
 
     args.extend(["-filter_complex", filter_complex])
     args.extend(["-map", "[outv]"])
+
+    # 出力側 -t でA〜B区間ちょうどの長さに揃える（ブーメランは2倍長のため対象外）
+    if not options.boomerang and (start > 0 or end > 0):
+        args.extend(["-t", f"{dur:.3f}"])
+
     args.append(output_path)
 
     return args

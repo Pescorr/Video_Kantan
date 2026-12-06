@@ -81,6 +81,45 @@ def get_metadata(ffmpeg: FFmpegWrapper, filepath: str) -> VideoMetadata:
     )
 
 
+def get_keyframe_at_or_before(
+    ffmpeg: FFmpegWrapper,
+    filepath: str,
+    time_sec: float,
+) -> Optional[float]:
+    """time_sec 以前の直近キーフレーム時刻を返す
+
+    FFmpeg の入力側 `-ss` が実際に飛ぶ位置と同じ値。`-c copy` の切り出しは
+    必ずこの位置から始まるため、ロスレス切り出しが使えるかの判定に使う。
+
+    Returns:
+        キーフレーム時刻（秒）。判定できない場合は None
+    """
+    try:
+        output = ffmpeg.run_ffprobe([
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "packet=pts_time,flags",
+            "-read_intervals", f"{max(0.0, time_sec):.3f}%+#1",
+            "-of", "csv=p=0",
+            filepath,
+        ])
+    except Exception:
+        return None
+
+    for line in output.splitlines():
+        parts = line.strip().split(",")
+        if len(parts) < 2 or not parts[0]:
+            continue
+        # 先頭パケットがキーフレームでない場合は判定不能とみなす
+        if "K" not in parts[1]:
+            return None
+        try:
+            return float(parts[0])
+        except ValueError:
+            return None
+    return None
+
+
 def extract_frame(
     ffmpeg: FFmpegWrapper,
     filepath: str,

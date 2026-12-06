@@ -25,6 +25,9 @@ class PlayerEngine:
     コールバックでGUIに渡す。順再生・逆再生・ピンポン再生に対応。
     """
 
+    # 実時間から遅れた際に1フレームあたり間引ける最大フレーム数
+    MAX_FRAME_SKIP = 5
+
     def __init__(self, ffmpeg: FFmpegWrapper):
         self._ffmpeg = ffmpeg
         self._metadata: Optional[VideoMetadata] = None
@@ -228,6 +231,10 @@ class PlayerEngine:
             args.extend(["-vf", "reverse"])
 
         args.extend([
+            # 固定フレームレートを強制。パイプから届く1フレーム = 1/fps 秒 が
+            # 保証されるため、消費フレーム数からメディア時刻を正確に算出できる
+            # （VFR動画でもタイムスタンプがずれない）。
+            "-r", f"{meta.fps:.6f}",
             "-f", "rawvideo",
             "-pix_fmt", "rgb24",
             "-s", f"{display_w}x{display_h}",
@@ -241,13 +248,19 @@ class PlayerEngine:
             return False
 
         frame_size = display_w * display_h * 3
-        original_frame_interval = 1.0 / meta.fps
+        frame_interval = 1.0 / meta.fps
 
-        # B2: タイムスタンプを実経過時間ベースに変更（理想値 frame_index*interval の代替）
-        # 毎フレームの dt × speed を累積。一時停止待機時間は除外するため、
-        # 速度一定時は (now - pass_start) * speed と等価。
-        prev_frame_wall: Optional[float] = None
-        elapsed_media = 0.0
+        # 絶対時刻スケジューリング:
+        #   旧実装は「1フレーム処理後に残り時間だけ sleep」する相対ペース配分
+        #   だったため、sleep のオーバーシュートやフレーム処理の超過分が毎フレーム
+        #   蓄積し、映像だけが実時間から遅れ続けていた（音声は実時間基準で進むため、
+        #   長時間再生でズレが単調に増加する）。
+        #   ここではフレームの表示予定時刻を絶対値で保持し、遅れた分はフレームを
+        #   間引いて実時間に追従させる。タイムスタンプは「実際に消費したフレーム数」
+        #   由来にするため、画面に出ている絵と常に一致する。
+        frames_consumed = 0
+        next_deadline: Optional[float] = None
+        eof = False
 
         while not self._stop_event.is_set():
             # 一時停止中は待機
@@ -259,27 +272,54 @@ class PlayerEngine:
             if self._stop_event.is_set():
                 break
 
-            frame_start = time.perf_counter()
-
-            # B2: 実経過時間 × speed をメディア進捗として累積（一時停止待機は除外）
-            if prev_frame_wall is not None and not was_paused:
-                elapsed_media += (frame_start - prev_frame_wall) * self._speed
-            prev_frame_wall = frame_start
+            if was_paused:
+                # 一時停止していた時間はスケジュールから除外する
+                next_deadline = None
 
             # 1フレーム読み取り
             data = process.stdout.read(frame_size)
             if not data or len(data) < frame_size:
                 break  # 区間終了
 
+            if next_deadline is None:
+                # 最初のフレーム（= FFmpeg 起動待ち明け）を基準にする
+                next_deadline = time.perf_counter()
+            frames_consumed += 1
+            next_deadline += frame_interval / self._speed
+
+            # 遅れている分はフレームを間引いて実時間に追い付く
+            skipped = 0
+            while skipped < self.MAX_FRAME_SKIP:
+                if (time.perf_counter() - next_deadline) < frame_interval / self._speed:
+                    break
+                read_start = time.perf_counter()
+                next_data = process.stdout.read(frame_size)
+                if not next_data or len(next_data) < frame_size:
+                    eof = True
+                    break
+                data = next_data
+                frames_consumed += 1
+                next_deadline += frame_interval / self._speed
+                skipped += 1
+                if (time.perf_counter() - read_start) > frame_interval / self._speed:
+                    # デコーダ自体が実時間に追い付いていない。間引いても回復しない
+                    # ばかりか表示がさらに飛ぶため、ここで打ち切る。
+                    break
+            if eof:
+                break
+
+            # 表示中のフレームのメディア時刻（消費フレーム数から算出）
+            media_elapsed = (frames_consumed - 1) * frame_interval
+
             try:
                 img = Image.frombytes("RGB", (display_w, display_h), data)
 
                 if reverse:
-                    # 逆再生: タイムスタンプはB→Aに進行（B2: 実経過時間ベース、A点でクランプ）
-                    timestamp = max(self._b_point - elapsed_media, self._a_point)
+                    # 逆再生: タイムスタンプはB→Aに進行（A点でクランプ）
+                    timestamp = max(self._b_point - media_elapsed, self._a_point)
                 else:
-                    # 順再生（B2: 実経過時間ベース、B点でクランプ）
-                    timestamp = min(start_time + elapsed_media, self._b_point)
+                    # 順再生（B点でクランプ）
+                    timestamp = min(start_time + media_elapsed, self._b_point)
 
                 self._current_time = timestamp
 
@@ -292,10 +332,8 @@ class PlayerEngine:
             except Exception:
                 break
 
-            # FPSに合わせてスリープ（速度反映）
-            display_interval = original_frame_interval / self._speed
-            elapsed = time.perf_counter() - frame_start
-            sleep_time = display_interval - elapsed
+            # 次フレームの表示予定時刻まで待つ
+            sleep_time = next_deadline - time.perf_counter()
             if sleep_time > 0:
                 time.sleep(sleep_time)
 
